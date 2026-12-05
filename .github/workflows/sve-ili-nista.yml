@@ -7,6 +7,12 @@ on:
     - cron: "5 18 * * *"
     - cron: "5 19 * * *"
   workflow_dispatch:   # rucno pokretanje (Actions -> Run workflow)
+    inputs:
+      mode:
+        description: "latest = zadnjih 10 kola (brzo), full = klikaj PRIKAZI VISE do kraja"
+        type: choice
+        options: [latest, full]
+        default: latest
 
 permissions:
   contents: write      # commit CSV-a + kreiranje releasea
@@ -52,15 +58,29 @@ jobs:
         run: |
           pip install -r requirements.txt
           playwright install --with-deps chromium
+          sudo apt-get install -y xvfb
 
       - name: Scrape (3 pokusaja)
         if: steps.guard.outputs.run == 'true'
+        env:
+          MODE: ${{ github.event.inputs.mode || 'latest' }}
         run: |
-          for i in 1 2 3; do
-            python lutrija_scraper.py --seed data/sve_ili_nista.csv -o data/sve_ili_nista.csv && ok=1 && break
-            echo "pokusaj $i nije uspio, cekam 60 s"; sleep 60
+          FLAG="--latest"; [ "$MODE" = "full" ] && FLAG=""
+          ok=0
+          for attempt in 1 2 3; do
+            if xvfb-run -a python lutrija_scraper.py $FLAG --headed \
+                 --seed data/sve_ili_nista.csv -o data/sve_ili_nista.csv; then ok=1; break; fi
+            echo "pokusaj $attempt nije uspio, cekam 60 s"; sleep 60
           done
-          [ "${ok:-0}" = "1" ] || { echo "scrape nije uspio"; exit 1; }
+          [ "$ok" = "1" ] || { echo "scrape nije uspio"; exit 1; }
+
+      - name: Debug artefakti (HTML/screenshot kad dohvat ne uspije)
+        if: always() && steps.guard.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
 
       - name: Provjera i naziv datoteke
         if: steps.guard.outputs.run == 'true'
