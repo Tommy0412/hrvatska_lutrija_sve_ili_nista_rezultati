@@ -1,0 +1,105 @@
+name: Sve ili Ništa - dnevni release
+
+on:
+  schedule:
+    # GitHub cron je u UTC. 20:00 po Zagrebu = 19:00 UTC (zima) / 18:00 UTC (ljeto).
+    # Pokrecu se oba, a guard dolje pusta samo onaj koji pada u 20 h po Zagrebu.
+    - cron: "5 18 * * *"
+    - cron: "5 19 * * *"
+  workflow_dispatch:   # rucno pokretanje (Actions -> Run workflow)
+
+permissions:
+  contents: write      # commit CSV-a + kreiranje releasea
+
+concurrency:
+  group: sve-ili-nista
+  cancel-in-progress: false
+
+jobs:
+  scrape-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard (20 h Europe/Zagreb)
+        id: guard
+        run: |
+          HOUR=$(TZ=Europe/Zagreb date +%H)
+          TODAY=$(TZ=Europe/Zagreb date +%F)
+          TAG="sve-ili-nista-$TODAY"
+          RUN=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            # dopusti 20 i 21 h (kasnjenje cron-a), ali samo jednom dnevno
+            if [ "$HOUR" != "20" ] && [ "$HOUR" != "21" ]; then RUN=false; fi
+            if gh release view "$TAG" >/dev/null 2>&1; then RUN=false; fi
+          fi
+          echo "tag=$TAG"     >> "$GITHUB_OUTPUT"
+          echo "today=$(TZ=Europe/Zagreb date +%d.%m.%Y)" >> "$GITHUB_OUTPUT"
+          echo "run=$RUN"     >> "$GITHUB_OUTPUT"
+          echo "Zagreb sat: $HOUR, run=$RUN, tag=$TAG"
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalacija
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Scrape (3 pokusaja)
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          for i in 1 2 3; do
+            python lutrija_scraper.py --seed data/sve_ili_nista.csv -o data/sve_ili_nista.csv && ok=1 && break
+            echo "pokusaj $i nije uspio, cekam 60 s"; sleep 60
+          done
+          [ "${ok:-0}" = "1" ] || { echo "scrape nije uspio"; exit 1; }
+
+      - name: Provjera i naziv datoteke
+        if: steps.guard.outputs.run == 'true'
+        id: meta
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import csv
+          from datetime import datetime
+          rows = list(csv.DictReader(open("data/sve_ili_nista.csv", encoding="utf-8-sig")))
+          d = sorted(datetime.strptime(r["datum"], "%d.%m.%Y") for r in rows)
+          print(f"count={len(rows)}")
+          print(f"od={d[0]:%d.%m.%Y}")
+          print(f"do={d[-1]:%d.%m.%Y}")
+          PY
+          cat "$GITHUB_OUTPUT" | tail -3
+
+      - name: Zadnje kolo mora biti današnje (samo scheduled)
+        if: steps.guard.outputs.run == 'true' && github.event_name == 'schedule'
+        run: |
+          if [ "${{ steps.meta.outputs.do }}" != "${{ steps.guard.outputs.today }}" ]; then
+            echo "Zadnje kolo je ${{ steps.meta.outputs.do }}, ocekivano ${{ steps.guard.outputs.today }}"; exit 1
+          fi
+
+      - name: Commit CSV
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/sve_ili_nista.csv
+          git diff --cached --quiet || git commit -m "Sve ili Ništa: podaci do ${{ steps.meta.outputs.do }}"
+          git push
+
+      - name: Release
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          FILE="sve_ili_nista_od_${{ steps.meta.outputs.od }}_do_${{ steps.meta.outputs.do }}.csv"
+          cp data/sve_ili_nista.csv "$FILE"
+          gh release delete "${{ steps.guard.outputs.tag }}" --cleanup-tag -y || true
+          gh release create "${{ steps.guard.outputs.tag }}" "$FILE" \
+            --target "${{ github.ref_name }}" \
+            --title "Sve ili Ništa ${{ steps.meta.outputs.od }} - ${{ steps.meta.outputs.do }}" \
+            --notes "Kompletan popis kola: ${{ steps.meta.outputs.count }} (od ${{ steps.meta.outputs.od }} do ${{ steps.meta.outputs.do }})."
